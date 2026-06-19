@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# uv / venv
+.venv/
+
+# tooling caches
+.ruff_cache/
+
+# local Claude Code config
+.claude/
