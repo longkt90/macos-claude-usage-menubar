@@ -40,6 +40,8 @@ class ClaudeUsageApp(rumps.App):
         self.tracker = UsageTracker()
         cfg = _load_config()
         self.debug = bool(cfg.get("debug", False))
+        self.privacy = bool(cfg.get("privacy", False))
+        self._aliases: dict[str, str] = {}  # real project name -> "projectN"
         self.timer = rumps.Timer(self._tick, REFRESH_SECONDS)
         self.timer.start()
         self._tick(None)  # populate immediately
@@ -57,6 +59,15 @@ class ClaudeUsageApp(rumps.App):
         self._render()
 
     def _render(self):
+        if self.privacy:
+            # Stable, deterministic aliases so the same project keeps the same
+            # number across refreshes (sorted by real name).
+            self._aliases = {
+                p: f"project{i + 1}"
+                for i, p in enumerate(
+                    sorted({s.project for s in self.tracker.sessions.values()})
+                )
+            }
         tokens, cost, n = self.tracker.today_totals()
         self.title = f"⚡ {humanize(tokens)}  ${cost:.2f}"
 
@@ -70,10 +81,29 @@ class ClaudeUsageApp(rumps.App):
         if self.debug:
             items += [None]
             items.append(self._debug_section())
-        items += [None, self._debug_toggle(), self._refresh_item(), None, self._quit_item()]
+        items += [
+            None,
+            self._debug_toggle(),
+            self._privacy_toggle(),
+            self._refresh_item(),
+            None,
+            self._quit_item(),
+        ]
 
         self.menu.clear()
         self.menu = items
+
+    # ---- privacy masking --------------------------------------------------
+
+    def _pname(self, project: str) -> str:
+        """Project name, aliased to projectN when privacy mode is on."""
+        if self.privacy:
+            return self._aliases.get(project, "project?")
+        return project
+
+    def _mask(self, text: str, fallback: str = "…") -> str:
+        """Hide free-text (prompt/title/branch) that could leak project info."""
+        return fallback if self.privacy else text
 
     # ---- sections ---------------------------------------------------------
 
@@ -82,19 +112,19 @@ class ClaudeUsageApp(rumps.App):
         if not s:
             return [rumps.MenuItem("No active session")]
         header = rumps.MenuItem(
-            f"Active · {s.project}  ({humanize(s.tokens)} tok · ${s.cost:.2f})"
+            f"Active · {self._pname(s.project)}  ({humanize(s.tokens)} tok · ${s.cost:.2f})"
         )
-        sub = rumps.MenuItem(f"  {s.title()}")
-        branch = rumps.MenuItem(f"  branch: {s.git_branch or '—'}")
+        sub = rumps.MenuItem(f"  {self._mask(s.title(), s.short_id())}")
+        branch = rumps.MenuItem(f"  branch: {self._mask(s.git_branch or '—')}")
         return [header, sub, branch]
 
     def _recent_section(self) -> rumps.MenuItem:
         root = rumps.MenuItem("Recent sessions")
         for s in self.tracker.recent_sessions(12):
-            label = f"{s.project} · {humanize(s.tokens)} tok · ${s.cost:.2f}"
+            label = f"{self._pname(s.project)} · {humanize(s.tokens)} tok · ${s.cost:.2f}"
             node = rumps.MenuItem(label)
             node.add(rumps.MenuItem(f"id: {s.short_id()}"))
-            node.add(rumps.MenuItem(f"title: {s.title()}"))
+            node.add(rumps.MenuItem(f"title: {self._mask(s.title(), s.short_id())}"))
             node.add(rumps.MenuItem(f"output: {humanize(s.output_tokens)} tok"))
             node.add(rumps.MenuItem(f"last: {s.last_ts[:19].replace('T', ' ')}"))
             # Per-session top prompts so the breakdown is always one level away.
@@ -102,7 +132,7 @@ class ClaudeUsageApp(rumps.App):
             if top:
                 node.add(rumps.separator)
                 for b in top:
-                    node.add(rumps.MenuItem(f"  {humanize(b.tokens)} · {b.label}"))
+                    node.add(rumps.MenuItem(f"  {humanize(b.tokens)} · {self._mask(b.label)}"))
             root.add(node)
         if not root._menu.numberOfItems():
             root.add(rumps.MenuItem("none"))
@@ -113,7 +143,11 @@ class ClaudeUsageApp(rumps.App):
 
         prompts = rumps.MenuItem("Heaviest prompts")
         for s, b in self.tracker.top_prompts(8):
-            prompts.add(rumps.MenuItem(f"{humanize(b.tokens)} · {s.project}: {b.label}"))
+            prompts.add(
+                rumps.MenuItem(
+                    f"{humanize(b.tokens)} · {self._pname(s.project)}: {self._mask(b.label)}"
+                )
+            )
         if not prompts._menu.numberOfItems():
             prompts.add(rumps.MenuItem("none"))
         root.add(prompts)
@@ -146,7 +180,17 @@ class ClaudeUsageApp(rumps.App):
 
     def _toggle_debug(self, sender):
         self.debug = not self.debug
-        _save_config({"debug": self.debug})
+        _save_config({"debug": self.debug, "privacy": self.privacy})
+        self._render()
+
+    def _privacy_toggle(self) -> rumps.MenuItem:
+        item = rumps.MenuItem("Privacy mode (alias projects)", callback=self._toggle_privacy)
+        item.state = 1 if self.privacy else 0
+        return item
+
+    def _toggle_privacy(self, sender):
+        self.privacy = not self.privacy
+        _save_config({"debug": self.debug, "privacy": self.privacy})
         self._render()
 
     def _refresh_item(self) -> rumps.MenuItem:
